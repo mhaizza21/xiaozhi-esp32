@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/CMakeFiles/bootloader
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/CMakeFiles/bootloader.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/CMakeFiles/bootloader-complete.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+C:/Users/Mhaiz/Projects/mhaibot/xiaozhi-esp32/build_s3_center_uart/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule

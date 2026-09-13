@@ -1,6 +1,7 @@
 #include "no_audio_codec.h"
 
 #include <esp_log.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -16,7 +17,11 @@ NoAudioCodec::~NoAudioCodec() {
     }
 }
 
-NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
+NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din)
+    : NoAudioCodecDuplex(input_sample_rate, output_sample_rate, bclk, ws, dout, din, I2S_STD_SLOT_LEFT) {
+}
+
+NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din, i2s_std_slot_mask_t slot_mask) {
     duplex_ = true;
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
@@ -46,7 +51,7 @@ NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_
             .data_bit_width = I2S_DATA_BIT_WIDTH_32BIT,
             .slot_bit_width = I2S_SLOT_BIT_WIDTH_AUTO,
             .slot_mode = I2S_SLOT_MODE_MONO,
-            .slot_mask = I2S_STD_SLOT_LEFT,
+            .slot_mask = slot_mask,
             .ws_width = I2S_DATA_BIT_WIDTH_32BIT,
             .ws_pol = false,
             .bit_shift = true,
@@ -248,10 +253,21 @@ int NoAudioCodec::Read(int16_t* dest, int samples) {
     }
 
     samples = bytes_read / sizeof(int32_t);
+    int32_t raw_peak = 0;
+    int32_t raw_nonzero = 0;
     for (int i = 0; i < samples; i++) {
+        int32_t raw = bit32_buffer[i];
+        int32_t raw_abs = raw < 0 ? -raw : raw;
+        raw_peak = std::max(raw_peak, raw_abs);
+        if (raw != 0) {
+            ++raw_nonzero;
+        }
         int32_t value = bit32_buffer[i] >> 12;
         dest[i] = (value > INT16_MAX) ? INT16_MAX : (value < -INT16_MAX) ? -INT16_MAX : (int16_t)value;
     }
+    ESP_LOGI(TAG, "MHAIBOT_I2S_RAW samples=%d raw_peak=%ld raw_nonzero=%ld first=%ld",
+        samples, static_cast<long>(raw_peak), static_cast<long>(raw_nonzero),
+        samples > 0 ? static_cast<long>(bit32_buffer.front()) : 0);
     return samples;
 }
 

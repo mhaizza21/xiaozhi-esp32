@@ -23,6 +23,7 @@ public:
 class NoAudioCodecDuplex : public NoAudioCodec {
 public:
     NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din);
+    NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din, i2s_std_slot_mask_t slot_mask);
 };
 
 class NoAudioCodecSimplex : public NoAudioCodec {

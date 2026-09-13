@@ -1,9 +1,11 @@
 #include "application.h"
 #include "button.h"
-#include "codecs/dummy_audio_codec.h"
+#include "codecs/no_audio_codec.h"
 #include "config.h"
 #include "display/lcd_display.h"
 #include "mcp_server.h"
+#include "mhaibot_behavior_model.h"
+#include "mhaibot_face_v2.h"
 #include "mhaibot_sensor_hub.h"
 #include "wifi_board.h"
 
@@ -16,9 +18,249 @@
 #include <esp_lcd_touch_cst816s.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <freertos/task.h>
 #include <lvgl.h>
 
+#include <atomic>
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
 #define TAG "WsS3TouchLcd169"
+
+namespace {
+lv_color_t MhaiBotFaceColor() {
+    return lv_color_hex(0x00E5FF);
+}
+
+class MhaiBotLcdDisplay : public SpiLcdDisplay {
+public:
+    MhaiBotLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
+                      int width, int height, int offset_x, int offset_y, bool mirror_x,
+                      bool mirror_y, bool swap_xy)
+        : SpiLcdDisplay(panel_io, panel, width, height, offset_x, offset_y, mirror_x,
+                        mirror_y, swap_xy) {}
+
+    ~MhaiBotLcdDisplay() override {
+        DisplayLockGuard lock(this);
+        face_.reset();
+    }
+
+    void SetupUI() override {
+        SpiLcdDisplay::SetupUI();
+
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        CreateMhaiBotFace();
+        ShowMhaiBotFace("neutral");
+        ESP_LOGI(TAG, "MhaiBot FaceV2 registered as primary display emotion layer");
+    }
+
+    void SetEmotion(const char* emotion) override {
+        if (face_ == nullptr) {
+            SpiLcdDisplay::SetEmotion(emotion);
+            return;
+        }
+
+        DisplayLockGuard lock(this);
+        ShowMhaiBotFace(emotion);
+    }
+
+    void SetTheme(Theme* theme) override {
+        SpiLcdDisplay::SetTheme(theme);
+        if (face_ == nullptr) {
+            return;
+        }
+
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        face_->SetColor(MhaiBotFaceColor());
+    }
+
+    void SetStatus(const char* status) override {
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        ApplyFaceVisibility();
+    }
+
+    void ShowNotification(const std::string& notification, int duration_ms) override {
+        ShowNotification(notification.c_str(), duration_ms);
+    }
+
+    void ShowNotification(const char* notification, int duration_ms) override {
+        (void)notification;
+        (void)duration_ms;
+
+        DisplayLockGuard lock(this);
+        if (face_ != nullptr) {
+            face_->SetEmotion(MhaiBotFaceV2::Emotion::kHappy);
+            PublishBehaviorIntentLocked("notification");
+        }
+        ApplyMhaiBotFaceTheme();
+        ApplyFaceVisibility();
+    }
+
+    void SetChatMessage(const char* role, const char* content) override {
+        (void)role;
+        (void)content;
+
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        ApplyFaceVisibility();
+    }
+
+    void ClearChatMessages() override {
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        ApplyFaceVisibility();
+    }
+
+    void UpdateStatusBar(bool update_all) override {
+        (void)update_all;
+
+        DisplayLockGuard lock(this);
+        ApplyMhaiBotFaceTheme();
+        ApplyFaceVisibility();
+    }
+
+private:
+    void ApplyMhaiBotFaceTheme() {
+        lv_obj_t* screen = lv_screen_active();
+        lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
+        lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
+
+        lv_obj_t* dark_surfaces[] = {container_, content_};
+        for (auto* obj : dark_surfaces) {
+            if (obj == nullptr) {
+                continue;
+            }
+            lv_obj_set_style_bg_color(obj, lv_color_black(), 0);
+            lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+            lv_obj_set_style_border_width(obj, 0, 0);
+        }
+
+        lv_obj_t* hidden_chrome[] = {
+            top_bar_,           status_bar_,         bottom_bar_,
+            low_battery_popup_, notification_label_, chat_message_label_,
+            network_label_,     mute_label_,         battery_label_,
+            status_label_,
+        };
+        for (auto* obj : hidden_chrome) {
+            if (obj != nullptr) {
+                lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
+    }
+
+    void CreateMhaiBotFace() {
+        if (face_ != nullptr || container_ == nullptr) {
+            return;
+        }
+
+        MhaiBotFaceV2::Config config{};
+        config.root_width = DISPLAY_WIDTH;
+        config.root_height = DISPLAY_HEIGHT;
+        config.vertical_offset = 0;
+        config.eye_width = 46;
+        config.eye_height = 46;
+        config.eye_gap = 34;
+        config.eye_y = 88;
+        config.corner_radius = 14;
+        config.tick_ms = 33;
+        config.transition_ms = 260;
+
+        face_ = std::make_unique<MhaiBotFaceV2>(lv_screen_active(), MhaiBotFaceColor(), config);
+        face_->SetColor(MhaiBotFaceColor());
+    }
+
+    static MhaiBotFaceV2::Emotion MapEmotion(const char* emotion) {
+        if (emotion == nullptr) {
+            return MhaiBotFaceV2::Emotion::kNeutral;
+        }
+        if (std::strcmp(emotion, "robot_2") == 0) {
+            return MhaiBotFaceV2::Emotion::kRobot2;
+        }
+        if (std::strcmp(emotion, "happy") == 0 || std::strcmp(emotion, "laughing") == 0 ||
+            std::strcmp(emotion, "funny") == 0 || std::strcmp(emotion, "notification") == 0 ||
+            std::strcmp(emotion, "excited") == 0) {
+            return MhaiBotFaceV2::Emotion::kHappy;
+        }
+        if (std::strcmp(emotion, "thinking") == 0 || std::strcmp(emotion, "confused") == 0 ||
+            std::strcmp(emotion, "warning") == 0) {
+            return MhaiBotFaceV2::Emotion::kThinking;
+        }
+        if (std::strcmp(emotion, "listening") == 0 || std::strcmp(emotion, "surprised") == 0 ||
+            std::strcmp(emotion, "shocked") == 0) {
+            return MhaiBotFaceV2::Emotion::kListening;
+        }
+        if (std::strcmp(emotion, "speaking") == 0) {
+            return MhaiBotFaceV2::Emotion::kSpeaking;
+        }
+        if (std::strcmp(emotion, "relaxed") == 0) {
+            return MhaiBotFaceV2::Emotion::kRelaxed;
+        }
+        if (std::strcmp(emotion, "confident") == 0) {
+            return MhaiBotFaceV2::Emotion::kConfident;
+        }
+        if (std::strcmp(emotion, "sleepy") == 0) {
+            return MhaiBotFaceV2::Emotion::kSleepy;
+        }
+        if (std::strcmp(emotion, "sleeping") == 0 || std::strcmp(emotion, "sleep") == 0) {
+            return MhaiBotFaceV2::Emotion::kSleeping;
+        }
+        return MhaiBotFaceV2::Emotion::kNeutral;
+    }
+
+    void ShowMhaiBotFace(const char* emotion) {
+        if (gif_controller_) {
+            gif_controller_->Stop();
+            gif_controller_.reset();
+        }
+        if (emoji_box_ != nullptr) {
+            lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (emoji_label_ != nullptr) {
+            lv_obj_add_flag(emoji_label_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (emoji_image_ != nullptr) {
+            lv_obj_add_flag(emoji_image_, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (face_ == nullptr) {
+            return;
+        }
+        face_->SetColor(MhaiBotFaceColor());
+        face_->SetEmotion(MapEmotion(emotion));
+        PublishBehaviorIntentLocked(emotion);
+        ApplyFaceVisibility();
+    }
+
+    void ApplyFaceVisibility() {
+        if (face_ == nullptr) {
+            return;
+        }
+        face_->Show();
+    }
+
+    void PublishBehaviorIntentLocked(const char* emotion) {
+        if (face_ == nullptr) {
+            return;
+        }
+
+        MhaiBotBehaviorInput input{};
+        input.state = Application::GetInstance().GetDeviceState();
+        input.emotion = emotion;
+        input.groggy_wake_active = face_->IsGroggyWakeActive();
+        input.servo_available = false;
+
+        face_->PublishIntent(behavior_model_.FromInput(input).eye);
+    }
+
+    std::unique_ptr<MhaiBotFaceV2> face_;
+    MhaiBotBehaviorModel behavior_model_;
+};
+}  // namespace
 
 class WaveshareEsp32s3TouchLcd169 : public WifiBoard {
 private:
@@ -26,6 +268,9 @@ private:
     LcdDisplay* display_ = nullptr;
     MhaibotSensorHub* sensor_hub_ = nullptr;
     Button boot_button_;
+#if MHAIBOT_AUDIO_LOOPBACK_DIAGNOSTIC
+    std::atomic<bool> audio_loopback_running_{false};
+#endif
 
     void InitializePowerControl() {
         gpio_config_t hold_cfg = {};
@@ -91,8 +336,8 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel, true));
 
-        display_ = new SpiLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X, DISPLAY_OFFSET_Y,
-                                     DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
+        display_ = new MhaiBotLcdDisplay(panel_io, panel, DISPLAY_WIDTH, DISPLAY_HEIGHT, DISPLAY_OFFSET_X,
+                                         DISPLAY_OFFSET_Y, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y, DISPLAY_SWAP_XY);
     }
 
     void InitializeTouch() {
@@ -149,6 +394,10 @@ private:
             if (sensor_hub_) {
                 sensor_hub_->RecordTouchEvent("boot_button_click");
             }
+#if MHAIBOT_AUDIO_LOOPBACK_DIAGNOSTIC
+            StartMicOnlyDiagnostic();
+            return;
+#endif
             if (app.GetDeviceState() == kDeviceStateStarting) {
                 EnterWifiConfigMode();
                 return;
@@ -156,6 +405,205 @@ private:
             app.ToggleChatState();
         });
     }
+
+#if MHAIBOT_AUDIO_LOOPBACK_DIAGNOSTIC
+    static void SpeakerBeepDiagnosticTaskEntry(void* arg) {
+        static_cast<WaveshareEsp32s3TouchLcd169*>(arg)->SpeakerBeepDiagnosticTask();
+    }
+
+    static void AutoSpeakerBeepDiagnosticTaskEntry(void* arg) {
+        auto* board = static_cast<WaveshareEsp32s3TouchLcd169*>(arg);
+        vTaskDelay(pdMS_TO_TICKS(8000));
+        ESP_LOGI(TAG, "MHAIBOT_SPEAKER_BEEP_AUTO_TRIGGER");
+        board->StartSpeakerBeepDiagnostic();
+        vTaskDelete(nullptr);
+    }
+
+    static void MicOnlyDiagnosticTaskEntry(void* arg) {
+        static_cast<WaveshareEsp32s3TouchLcd169*>(arg)->MicOnlyDiagnosticTask();
+    }
+
+    static void AutoMicOnlyDiagnosticTaskEntry(void* arg) {
+        auto* board = static_cast<WaveshareEsp32s3TouchLcd169*>(arg);
+        vTaskDelay(pdMS_TO_TICKS(8000));
+        ESP_LOGI(TAG, "MHAIBOT_MIC_ONLY_AUTO_TRIGGER");
+        board->StartMicOnlyDiagnostic();
+        vTaskDelete(nullptr);
+    }
+
+    static void AudioLoopbackDiagnosticTaskEntry(void* arg) {
+        static_cast<WaveshareEsp32s3TouchLcd169*>(arg)->AudioLoopbackDiagnosticTask();
+    }
+
+    void StartAutoSpeakerBeepDiagnostic() {
+        BaseType_t created = xTaskCreate(&AutoSpeakerBeepDiagnosticTaskEntry, "mhai_spk_auto",
+            3072, this, tskIDLE_PRIORITY + 1, nullptr);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "MHAIBOT_SPEAKER_BEEP_AUTO_TASK_CREATE_FAILED");
+        }
+    }
+
+    void StartAutoMicOnlyDiagnostic() {
+        BaseType_t created = xTaskCreate(&AutoMicOnlyDiagnosticTaskEntry, "mhai_mic_auto",
+            3072, this, tskIDLE_PRIORITY + 1, nullptr);
+        if (created != pdPASS) {
+            ESP_LOGE(TAG, "MHAIBOT_MIC_ONLY_AUTO_TASK_CREATE_FAILED");
+        }
+    }
+
+    void StartSpeakerBeepDiagnostic() {
+        if (audio_loopback_running_.exchange(true)) {
+            ESP_LOGW(TAG, "MHAIBOT_SPEAKER_BEEP_BUSY");
+            return;
+        }
+
+        BaseType_t created = xTaskCreate(&SpeakerBeepDiagnosticTaskEntry, "mhai_spk_beep",
+            4096, this, tskIDLE_PRIORITY + 1, nullptr);
+        if (created != pdPASS) {
+            audio_loopback_running_.store(false);
+            ESP_LOGE(TAG, "MHAIBOT_SPEAKER_BEEP_TASK_CREATE_FAILED");
+        }
+    }
+
+    void StartMicOnlyDiagnostic() {
+        if (audio_loopback_running_.exchange(true)) {
+            ESP_LOGW(TAG, "MHAIBOT_MIC_ONLY_BUSY");
+            return;
+        }
+
+        BaseType_t created = xTaskCreate(&MicOnlyDiagnosticTaskEntry, "mhai_mic_only",
+            4096, this, tskIDLE_PRIORITY + 1, nullptr);
+        if (created != pdPASS) {
+            audio_loopback_running_.store(false);
+            ESP_LOGE(TAG, "MHAIBOT_MIC_ONLY_TASK_CREATE_FAILED");
+        }
+    }
+
+    void StartAudioLoopbackDiagnostic() {
+        if (audio_loopback_running_.exchange(true)) {
+            ESP_LOGW(TAG, "MHAIBOT_AUDIO_LOOPBACK_BUSY");
+            return;
+        }
+
+        BaseType_t created = xTaskCreate(&AudioLoopbackDiagnosticTaskEntry, "mhai_audio_loopback",
+            4096, this, tskIDLE_PRIORITY + 1, nullptr);
+        if (created != pdPASS) {
+            audio_loopback_running_.store(false);
+            ESP_LOGE(TAG, "MHAIBOT_AUDIO_LOOPBACK_TASK_CREATE_FAILED");
+        }
+    }
+
+    void SpeakerBeepDiagnosticTask() {
+        AudioCodec* codec = GetAudioCodec();
+        const int sample_rate = codec->output_sample_rate();
+        const int tone_hz = 880;
+        const int amplitude = 28000;
+        const int chunk_samples = sample_rate / 50;
+        std::vector<int16_t> pcm(chunk_samples);
+
+        ESP_LOGI(TAG, "MHAIBOT_SPEAKER_BEEP_START sample_rate=%d hz=%d", sample_rate, tone_hz);
+
+        codec->EnableOutput(true);
+        for (int beep = 0; beep < 3; ++beep) {
+            int phase = 0;
+            const int half_period = sample_rate / (tone_hz * 2);
+            for (int chunk = 0; chunk < 10; ++chunk) {
+                for (int i = 0; i < chunk_samples; ++i) {
+                    pcm[i] = (phase < half_period) ? amplitude : -amplitude;
+                    phase = (phase + 1) % (half_period * 2);
+                }
+                codec->OutputData(pcm);
+            }
+
+            std::fill(pcm.begin(), pcm.end(), 0);
+            for (int chunk = 0; chunk < 5; ++chunk) {
+                codec->OutputData(pcm);
+            }
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+        audio_loopback_running_.store(false);
+        ESP_LOGI(TAG, "MHAIBOT_SPEAKER_BEEP_READY");
+        vTaskDelete(nullptr);
+    }
+
+    void MicOnlyDiagnosticTask() {
+        AudioCodec* codec = GetAudioCodec();
+        const int sample_rate = codec->input_sample_rate();
+        const int channels = std::max(1, codec->input_channels());
+        const int frame_samples = std::max(160, sample_rate / 10) * channels;
+        std::vector<int16_t> pcm(frame_samples);
+
+        ESP_LOGI(TAG, "MHAIBOT_MIC_ONLY_START sample_rate=%d channels=%d frame_samples=%d duration_ms=6000",
+            sample_rate, channels, frame_samples);
+        ESP_LOGI(TAG, "MHAIBOT_MIC_ONLY_INSTRUCTION speak_now_then_pause");
+
+        codec->EnableInput(true);
+        codec->EnableOutput(true);
+        for (int frame = 0; frame < 60; ++frame) {
+            std::fill(pcm.begin(), pcm.end(), 0);
+            codec->OutputData(pcm);
+            bool ok = codec->InputData(pcm);
+
+            int32_t peak = 0;
+            int64_t sum_abs = 0;
+            int64_t sum = 0;
+            int32_t nonzero = 0;
+            for (int16_t sample : pcm) {
+                int32_t value = sample;
+                int32_t abs_value = value < 0 ? -value : value;
+                peak = std::max(peak, abs_value);
+                sum_abs += abs_value;
+                sum += value;
+                if (value != 0) {
+                    ++nonzero;
+                }
+            }
+
+            const int32_t avg_abs = pcm.empty() ? 0 : static_cast<int32_t>(sum_abs / pcm.size());
+            const int32_t mean = pcm.empty() ? 0 : static_cast<int32_t>(sum / static_cast<int64_t>(pcm.size()));
+            ESP_LOGI(TAG, "MHAIBOT_MIC_ONLY frame=%02d ok=%d peak=%ld avg_abs=%ld mean=%ld nonzero=%ld first=%d",
+                frame, ok ? 1 : 0, static_cast<long>(peak), static_cast<long>(avg_abs),
+                static_cast<long>(mean), static_cast<long>(nonzero), pcm.empty() ? 0 : pcm.front());
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+
+        codec->EnableInput(false);
+        codec->EnableOutput(false);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        audio_loopback_running_.store(false);
+        ESP_LOGI(TAG, "MHAIBOT_MIC_ONLY_READY");
+        vTaskDelete(nullptr);
+    }
+
+    void AudioLoopbackDiagnosticTask() {
+        auto& app = Application::GetInstance();
+        ESP_LOGI(TAG, "MHAIBOT_AUDIO_LOOPBACK_START record_ms=3000");
+        app.Schedule([&app]() {
+            DeviceState state = app.GetDeviceState();
+            if (state != kDeviceStateWifiConfiguring && state != kDeviceStateAudioTesting) {
+                app.SetDeviceState(kDeviceStateWifiConfiguring);
+            }
+            app.GetAudioService().EnableAudioTesting(true);
+            app.SetDeviceState(kDeviceStateAudioTesting);
+        });
+
+        vTaskDelay(pdMS_TO_TICKS(3000));
+
+        ESP_LOGI(TAG, "MHAIBOT_AUDIO_LOOPBACK_STOP_AND_PLAY");
+        app.Schedule([&app]() {
+            app.GetAudioService().EnableAudioTesting(false);
+            app.SetDeviceState(kDeviceStateWifiConfiguring);
+            app.SetDeviceState(kDeviceStateActivating);
+            app.SetDeviceState(kDeviceStateIdle);
+        });
+
+        vTaskDelay(pdMS_TO_TICKS(500));
+        audio_loopback_running_.store(false);
+        ESP_LOGI(TAG, "MHAIBOT_AUDIO_LOOPBACK_READY");
+        vTaskDelete(nullptr);
+    }
+#endif
 
     void InitializeTools() {
         auto& mcp_server = McpServer::GetInstance();
@@ -197,10 +645,15 @@ public:
         InitializeButtons();
         InitializeTools();
         GetBacklight()->RestoreBrightness();
+#if MHAIBOT_AUDIO_LOOPBACK_DIAGNOSTIC
+        StartAutoMicOnlyDiagnostic();
+#endif
     }
 
     AudioCodec* GetAudioCodec() override {
-        static DummyAudioCodec audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE);
+        static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
+            I2S_STD_SLOT_LEFT);
         return &audio_codec;
     }
 

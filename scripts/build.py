@@ -49,6 +49,11 @@ def get_project_version() -> Optional[str]:
 
 def _run_idf(*args: str, preview: bool = False) -> None:
     command = ["idf.py"]
+    if os.name == "nt" and os.environ.get("IDF_PATH"):
+        command = [
+            sys.executable,
+            os.path.join(os.environ["IDF_PATH"], "tools", "idf.py"),
+        ]
     if preview:
         command.append("--preview")
     command.extend(args)
