@@ -30,6 +30,19 @@ int main() {
     assert(MhaiBotGroggyBrightness(6000, 75) == 75);
     assert(MhaiBotGroggyBrightness(2500, 12) == 20);
 
+    assert(MhaiBotResolveSavedBrightness(-5) == 10);
+    assert(MhaiBotResolveSavedBrightness(0) == 10);
+    assert(MhaiBotResolveSavedBrightness(1) == 1);
+    assert(MhaiBotResolveSavedBrightness(30) == 30);
+    assert(MhaiBotResolveSavedBrightness(75) == 75);
+    assert(MhaiBotResolveSavedBrightness(80) == 80);
+    assert(MhaiBotResolveSavedBrightness(100) == 100);
+    assert(MhaiBotResolveSavedBrightness(150) == 100);
+    // Groggy wake ramps toward the saved brightness (floor 20).
+    assert(MhaiBotGroggyBrightness(5000, MhaiBotResolveSavedBrightness(80)) == 80);
+    assert(MhaiBotGroggyBrightness(5000, MhaiBotResolveSavedBrightness(30)) == 30);
+    assert(MhaiBotGroggyBrightness(5000, MhaiBotResolveSavedBrightness(0)) == 20);
+
     assert(MhaiBotResolveAlert(false, false) == MhaiBotAlert::kNone);
     assert(MhaiBotResolveAlert(false, true) == MhaiBotAlert::kBatteryLow);
     assert(MhaiBotResolveAlert(true, false) == MhaiBotAlert::kError);

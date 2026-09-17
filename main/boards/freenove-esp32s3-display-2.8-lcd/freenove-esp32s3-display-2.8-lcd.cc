@@ -11,6 +11,7 @@
 #include "mcp_server.h"
 #include "mhaibot_display.h"
 #include "mhaibot_interaction_model.h"
+#include "settings.h"
 #include "wifi_board.h"
 
 #include <driver/i2c_master.h>
@@ -103,7 +104,6 @@ private:
     std::atomic<uint32_t> next_groggy_brightness_update_ms_{0};
     std::atomic<uint32_t> sleep_generation_{0};
     std::atomic<uint8_t> groggy_target_brightness_{75};
-    std::atomic<uint8_t> pre_sleep_brightness_{100};
     std::atomic<bool> sleeping_face_active_{false};
 
     void InitializeBatteryMonitor() {
@@ -203,6 +203,15 @@ private:
         display_->SetPanelPowered(false);
     }
 
+    // Awake brightness is the persisted user preference (NVS display/brightness,
+    // default 75), resolved with the same range rules as
+    // Backlight::RestoreBrightness(), so the groggy ramp ends where
+    // RestoreBrightness() leaves the backlight instead of at a runtime value.
+    static uint8_t SavedAwakeBrightness() {
+        Settings settings("display");
+        return MhaiBotResolveSavedBrightness(settings.GetInt("brightness", 75));
+    }
+
     void StartGroggyWake(uint32_t now_ms) {
         shutdown_applied_.store(false);
         screen_off_.store(false);
@@ -210,7 +219,7 @@ private:
         groggy_wake_active_.store(true);
         groggy_wake_started_ms_.store(now_ms);
         next_groggy_brightness_update_ms_.store(now_ms + 100);
-        groggy_target_brightness_.store(pre_sleep_brightness_.load());
+        groggy_target_brightness_.store(SavedAwakeBrightness());
         display_->SetPanelPowered(true);
         display_->StartGroggyWake();
         GetMhaiBotBacklight()->SetBrightnessImmediate(
@@ -315,7 +324,6 @@ private:
             Application::GetInstance().Schedule([this]() {
                 ESP_LOGI(TAG, "Idle timeout reached, entering MhaiBot sleep face");
                 sleep_generation_.fetch_add(1);
-                pre_sleep_brightness_.store(GetBacklight()->brightness());
                 sleeping_face_active_.store(true);
                 display_->CancelTransientAnimation();
                 display_->SetEmotion("sleeping");
@@ -391,7 +399,7 @@ public:
         InitializeTouch();
         InitializeButtons();
         InitializeTools();
-        GetBacklight()->SetBrightness(100);
+        GetBacklight()->RestoreBrightness();
     }
 
     virtual Led* GetLed() override {

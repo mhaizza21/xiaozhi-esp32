@@ -14,6 +14,10 @@ DISPLAY_SOURCE = BOARD_DIR / "mhaibot_display.cc"
 FACE_V2_HEADER = BOARD_DIR / "mhaibot_face_v2.h"
 FACE_V2_SOURCE = BOARD_DIR / "mhaibot_face_v2.cc"
 MODEL_TEST = ROOT / "scripts" / "tests" / "mhaibot_face_model_test.cc"
+COMMON_DIR = ROOT / "main" / "boards" / "common"
+BACKLIGHT_SOURCE = COMMON_DIR / "backlight.cc"
+BACKLIGHT_PARITY_TEST = ROOT / "scripts" / "tests" / "mhaibot_backlight_parity_test.cc"
+BACKLIGHT_PARITY_STUBS = ROOT / "scripts" / "tests" / "stubs" / "backlight_parity"
 
 
 def find_cxx_compiler():
@@ -64,7 +68,8 @@ class MhaiBotFaceModelTest(unittest.TestCase):
         self.assertIn("sleeping_face_active_.load()", power_body)
         self.assertIn("ApplyScreenOff();", power_body)
         self.assertIn("sleep_generation_.fetch_add(1);", power_body)
-        self.assertIn("pre_sleep_brightness_.store(GetBacklight()->brightness());", power_body)
+        self.assertNotIn("pre_sleep_brightness_", source)
+        self.assertNotIn("brightness()", power_body)
 
         self.assertIn("!self->screen_off_.load() && !self->sleeping_face_active_.load()", touch_task_body)
         self.assertIn("!self->groggy_wake_active_.load()", touch_task_body)
@@ -105,6 +110,8 @@ class MhaiBotFaceModelTest(unittest.TestCase):
         self.assertIn("next_groggy_brightness_update_ms_.store(now_ms + 100);", groggy_body)
         self.assertIn("GetMhaiBotBacklight()->SetBrightnessImmediate", groggy_body)
         self.assertIn("MhaiBotGroggyBrightness(0, groggy_target_brightness_.load())", groggy_body)
+        self.assertIn("groggy_target_brightness_.store(SavedAwakeBrightness());", groggy_body)
+        self.assertNotIn("brightness()", groggy_body)
         self.assertNotIn("next_groggy_brightness_update_ms_.store", update_groggy_body)
         self.assertIn("GetMhaiBotBacklight()->SetBrightnessImmediate", update_groggy_body)
         self.assertIn('display_->SetEmotion("neutral");', update_groggy_body)
@@ -125,6 +132,60 @@ class MhaiBotFaceModelTest(unittest.TestCase):
         forbidden = ("MQTT", "WEBSOCKET", "sdkconfig", "Protocol")
         for token in forbidden:
             self.assertNotIn(token, source)
+
+    def test_board_brightness_uses_saved_preference(self):
+        """Freenove wake ramp and boot both follow the persisted display brightness."""
+        source = BOARD_SOURCE.read_text(encoding="utf-8")
+        saved_body = method_body(source, "static uint8_t SavedAwakeBrightness()")
+        constructor_body = method_body(source, "FreenoveESP32S3Display() : boot_button_(BOOT_BUTTON_GPIO)")
+
+        self.assertIn('#include "settings.h"', source)
+        # Read-only open of the same namespace/key/default RestoreBrightness() uses.
+        self.assertIn('Settings settings("display");', saved_body)
+        self.assertIn('MhaiBotResolveSavedBrightness(settings.GetInt("brightness", 75))', saved_body)
+        self.assertNotIn("SetInt", saved_body)
+        self.assertIn("GetBacklight()->RestoreBrightness();", constructor_body)
+        self.assertNotIn("SetBrightness(100)", constructor_body)
+        # Sleep/screen-off dimming stays temporary (never persisted).
+        self.assertNotIn(", true)", "".join(line for line in source.splitlines() if "SetBrightness(" in line))
+
+    def test_backlight_restore_parity_runtime(self):
+        """Runs the unmodified common RestoreBrightness() against the board resolver."""
+        compiler = find_cxx_compiler()
+        if compiler is None:
+            self.skipTest("g++ or clang++ is required for the backlight parity test")
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "mhaibot_backlight_parity_test"
+            command = [
+                compiler,
+                "-std=c++17",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                str(BACKLIGHT_PARITY_STUBS),
+                "-I",
+                str(COMMON_DIR),
+                "-I",
+                str(BOARD_DIR),
+                str(BACKLIGHT_PARITY_TEST),
+                str(BACKLIGHT_SOURCE),
+                str(MODEL_SOURCE),
+                "-o",
+                str(output),
+            ]
+            try:
+                subprocess.run(command, check=True, cwd=ROOT, capture_output=True, text=True)
+            except subprocess.CalledProcessError as error:
+                output_text = f"{error.stdout}\n{error.stderr}"
+                if "Application Control policy has blocked" in output_text:
+                    self.skipTest(
+                        "Backlight parity assertions were not executed: "
+                        "host linker is blocked by Windows Application Control"
+                    )
+                raise AssertionError(output_text) from error
+            subprocess.run([str(output)], check=True, cwd=ROOT)
 
     def test_face_v2_transient_renderer_contract(self):
         header = FACE_V2_HEADER.read_text(encoding="utf-8")

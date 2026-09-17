@@ -52,6 +52,10 @@ uint32_t MhaiBotStartleDurationMs();
 std::string_view MhaiBotSleepText(uint32_t elapsed_ms);
 uint16_t MhaiBotGroggyProgressPerMille(uint32_t elapsed_ms);
 uint8_t MhaiBotGroggyBrightness(uint32_t elapsed_ms, uint8_t target_brightness);
+// Effective awake brightness for a persisted display/brightness value. Mirrors
+// the range handling of Backlight::RestoreBrightness(): a stored value <= 0
+// restores to 10, values above 100 clamp to 100, anything else is unchanged.
+uint8_t MhaiBotResolveSavedBrightness(int32_t stored_brightness);
 MhaiBotAlert MhaiBotResolveAlert(bool error_active, bool battery_low);
 
 int MhaiBotLowBatteryOnThresholdPercent();

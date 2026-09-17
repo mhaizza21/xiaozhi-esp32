@@ -14,6 +14,8 @@ constexpr uint32_t kIdleSleepTimeoutSeconds = 600;
 constexpr uint32_t kScreenOffIdleSeconds = 2400;
 constexpr uint32_t kGroggyWakeDurationMs = 5000;
 constexpr uint8_t kGroggyMinBrightness = 20;
+constexpr uint8_t kSavedBrightnessNonPositiveFallback = 10;
+constexpr uint8_t kMaxBrightness = 100;
 constexpr uint16_t kStartleTapMaxDriftPx = 24;
 constexpr uint32_t kStartleTapWindowMs = 700;
 constexpr uint32_t kStartleDurationMs = 700;
@@ -211,6 +213,16 @@ uint8_t MhaiBotGroggyBrightness(uint32_t elapsed_ms, uint8_t target_brightness) 
     const uint16_t progress = MhaiBotGroggyProgressPerMille(elapsed_ms);
     const uint16_t span = static_cast<uint16_t>(target_brightness - kGroggyMinBrightness);
     return static_cast<uint8_t>(kGroggyMinBrightness + (span * progress) / 1000U);
+}
+
+uint8_t MhaiBotResolveSavedBrightness(int32_t stored_brightness) {
+    if (stored_brightness <= 0) {
+        return kSavedBrightnessNonPositiveFallback;
+    }
+    if (stored_brightness > kMaxBrightness) {
+        return kMaxBrightness;
+    }
+    return static_cast<uint8_t>(stored_brightness);
 }
 
 MhaiBotAlert MhaiBotResolveAlert(bool error_active, bool battery_low) {
