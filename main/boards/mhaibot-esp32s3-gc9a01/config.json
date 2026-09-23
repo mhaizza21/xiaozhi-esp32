@@ -1,0 +1,9 @@
+{
+    "type": "mhaibot-esp32s3-gc9a01",
+    "target": "esp32s3",
+    "builds": [
+        {
+            "name": "mhaibot-esp32s3-gc9a01"
+        }
+    ]
+}

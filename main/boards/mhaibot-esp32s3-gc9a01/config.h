@@ -1,0 +1,46 @@
+#ifndef MHAIBOT_ESP32S3_GC9A01_CONFIG_H
+#define MHAIBOT_ESP32S3_GC9A01_CONFIG_H
+
+#include <driver/gpio.h>
+#include <driver/i2s_std.h>
+#include <driver/spi_master.h>
+
+#define AUDIO_INPUT_SAMPLE_RATE 16000
+#define AUDIO_OUTPUT_SAMPLE_RATE 24000
+
+#define AUDIO_I2S_MIC_GPIO_SCK GPIO_NUM_5
+#define AUDIO_I2S_MIC_GPIO_WS GPIO_NUM_6
+#define AUDIO_I2S_MIC_GPIO_DIN GPIO_NUM_7
+#define AUDIO_I2S_MIC_SLOT_MASK I2S_STD_SLOT_LEFT
+
+#define BOOT_BUTTON_GPIO GPIO_NUM_0
+
+#define LCD_SPI_HOST SPI3_HOST
+#define LCD_TYPE_GC9A01_SERIAL
+
+#define DISPLAY_WIDTH 240
+#define DISPLAY_HEIGHT 240
+
+#define DISPLAY_CS_PIN GPIO_NUM_8
+#define DISPLAY_DC_PIN GPIO_NUM_9
+#define DISPLAY_RST_PIN GPIO_NUM_10
+#define DISPLAY_MOSI_PIN GPIO_NUM_11
+#define DISPLAY_SCK_PIN GPIO_NUM_12
+#define DISPLAY_MISO_PIN GPIO_NUM_NC
+
+// Start conservatively. Raise to 40 MHz only after the 20 MHz hardware test passes.
+#define DISPLAY_SPI_SCLK_HZ (20 * 1000 * 1000)
+#define DISPLAY_SPI_MODE 0
+
+#define DISPLAY_OFFSET_X 0
+#define DISPLAY_OFFSET_Y 0
+#define DISPLAY_MIRROR_X true
+#define DISPLAY_MIRROR_Y false
+#define DISPLAY_SWAP_XY false
+#define DISPLAY_INVERT_COLOR true
+#define DISPLAY_RGB_ORDER LCD_RGB_ELEMENT_ORDER_BGR
+
+// The current GC9A01 wiring has no separate MCU-controlled backlight pin.
+#define DISPLAY_BACKLIGHT_PIN GPIO_NUM_NC
+
+#endif  // MHAIBOT_ESP32S3_GC9A01_CONFIG_H

@@ -352,6 +352,9 @@ choice BOARD_TYPE
     config BOARD_TYPE_MAGICLICK_C3_V2
         bool "Magiclick C3 V2 (神奇按钮)"
         depends on IDF_TARGET_ESP32C3
+    config BOARD_TYPE_MHAIBOT_ESP32S3_GC9A01
+        bool "MhaiBot ESP32-S3 GC9A01 240x240"
+        depends on IDF_TARGET_ESP32S3
     config BOARD_TYPE_MINSI_K08_DUAL
         bool "Minsi K08 Dual Network (敏思科技)"
         depends on IDF_TARGET_ESP32S3
