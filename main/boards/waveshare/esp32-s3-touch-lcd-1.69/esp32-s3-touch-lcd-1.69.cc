@@ -1,3 +1,4 @@
+#include "adc_battery_monitor.h"
 #include "application.h"
 #include "button.h"
 #include "codecs/dummy_audio_codec.h"
@@ -5,6 +6,7 @@
 #include "display/lcd_display.h"
 #include "mcp_server.h"
 #include "mhaibot_sensor_hub.h"
+#include "mhaibot_touch_source.h"
 #include "wifi_board.h"
 
 #include <driver/gpio.h>
@@ -16,15 +18,40 @@
 #include <esp_lcd_touch_cst816s.h>
 #include <esp_log.h>
 #include <esp_lvgl_port.h>
+#include <esp_timer.h>
 #include <lvgl.h>
 
 #define TAG "WsS3TouchLcd169"
+
+namespace {
+// Face shown for each sensor event while the robot is otherwise idle. Names
+// match the emotion vocabulary the display already understands.
+const char* EmotionForEvent(const MhaibotSensorEventInfo& info) {
+    switch (info.event) {
+        case MhaibotSensorEvent::kTouchPet:         return "happy";
+        case MhaibotSensorEvent::kTouchTap:         return "happy";
+        case MhaibotSensorEvent::kTouchStartle:     return "surprised";
+        case MhaibotSensorEvent::kMotionImpact:     return "surprised";
+        case MhaibotSensorEvent::kMotionShake:      return "confused";
+        case MhaibotSensorEvent::kMotionPickup:     return "surprised";
+        case MhaibotSensorEvent::kMotionSettled:    return "neutral";
+        case MhaibotSensorEvent::kPresenceDetected: return "happy";
+        case MhaibotSensorEvent::kPostureChanged:
+            return info.posture == "face_down" ? "confused" : "neutral";
+        default:
+            return nullptr;
+    }
+}
+}  // namespace
 
 class WaveshareEsp32s3TouchLcd169 : public WifiBoard {
 private:
     i2c_master_bus_handle_t i2c_bus_ = nullptr;
     LcdDisplay* display_ = nullptr;
     MhaibotSensorHub* sensor_hub_ = nullptr;
+    MhaiBotTouchSource touch_source_;
+    AdcBatteryMonitor* battery_monitor_ = nullptr;
+    esp_timer_handle_t rtc_save_timer_ = nullptr;
     Button boot_button_;
 
     void InitializePowerControl() {
@@ -50,6 +77,64 @@ private:
         sensor_hub_ = new MhaibotSensorHub(i2c_bus_);
         sensor_hub_->InitializeMotion();
         sensor_hub_->InitializeRtc();
+
+#ifdef MHAIBOT_PIR_GPIO
+        // Opt-in only. Nothing is driven until a board config assigns the pin
+        // and the module has been checked against the extension header.
+        PirSensor::Config pir_config;
+        pir_config.gpio = MHAIBOT_PIR_GPIO;
+        sensor_hub_->InitializePir(pir_config);
+#endif
+    }
+
+    void InitializeBatteryMonitor() {
+        // GPIO1 is ADC1 channel 0 behind a 2:1 divider, so VBAT = VADC * 3.
+        battery_monitor_ = new AdcBatteryMonitor(ADC_UNIT_1, ADC_CHANNEL_0, 200000.0f, 100000.0f);
+    }
+
+    // Seeds the RTC from the system clock once, a while after boot, by which
+    // time the network has usually provided a real time. Nothing here blocks
+    // startup, and a device that never gets online simply keeps its old RTC.
+    void ScheduleRtcSaveAfterNetworkTime() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            auto* board = static_cast<WaveshareEsp32s3TouchLcd169*>(arg);
+            if (board->sensor_hub_ != nullptr) {
+                board->sensor_hub_->SaveSystemClockToRtc();
+            }
+        };
+        args.arg = this;
+        args.name = "mhai_rtc_save";
+        if (esp_timer_create(&args, &rtc_save_timer_) == ESP_OK) {
+            esp_timer_start_once(rtc_save_timer_, 90ULL * 1000 * 1000);
+        }
+    }
+
+    // Sensor events only take over the face while the robot is idle: a chat
+    // turn owns the display and must not be interrupted by a bump on the desk.
+    void InitializeSensorBehavior() {
+        sensor_hub_->AddEventListener([this](const MhaibotSensorEventInfo& info) {
+            const char* emotion = EmotionForEvent(info);
+            if (emotion == nullptr) {
+                return;
+            }
+            if (info.event == MhaibotSensorEvent::kTouchTap ||
+                info.event == MhaibotSensorEvent::kTouchPet ||
+                info.event == MhaibotSensorEvent::kTouchStartle) {
+                sensor_hub_->RecordTouchEvent(MhaibotSensorEventName(info.event));
+            }
+
+            auto& app = Application::GetInstance();
+            app.Schedule([this, emotion]() {
+                if (display_ == nullptr) {
+                    return;
+                }
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateIdle) {
+                    return;
+                }
+                display_->SetEmotion(emotion);
+            });
+        });
     }
 
     void InitializeSpi() {
@@ -139,6 +224,10 @@ private:
         lvgl_port_add_touch(&touch_cfg);
         if (sensor_hub_) {
             sensor_hub_->SetTouchInitialized(true);
+            // The panel handle belongs to the LVGL port from here on; the
+            // source reads the LVGL input device rather than the chip.
+            touch_source_.SetReady(true);
+            sensor_hub_->AddSource(&touch_source_);
         }
         ESP_LOGI(TAG, "CST816T touch registered with LVGL");
     }
@@ -179,6 +268,11 @@ private:
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
                 return sensor_hub_->GetTouchJson();
             });
+        mcp_server.AddTool("self.sensors.sync_rtc_from_system",
+            "Write the current system clock into the PCF85063 RTC. Use after the device has a network-synced time.",
+            PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                return sensor_hub_->SaveSystemClockToRtc();
+            });
         mcp_server.AddTool("self.sensors.get_interaction_context",
             "Return read-only interpreted Mhaibot sensor context: posture, motion event, touch freshness, RTC time bucket, and suggested face label. This does not change robot behavior.",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
@@ -191,11 +285,16 @@ public:
         InitializePowerControl();
         InitializeI2c();
         InitializeSensors();
+        InitializeBatteryMonitor();
         InitializeSpi();
         InitializeDisplay();
         InitializeTouch();
         InitializeButtons();
         InitializeTools();
+        // Listeners must be registered before the sampling task starts.
+        InitializeSensorBehavior();
+        sensor_hub_->StartSampling();
+        ScheduleRtcSaveAfterNetworkTime();
         GetBacklight()->RestoreBrightness();
     }
 
@@ -211,6 +310,16 @@ public:
     Backlight* GetBacklight() override {
         static PwmBacklight backlight(DISPLAY_BACKLIGHT_PIN, DISPLAY_BACKLIGHT_OUTPUT_INVERT);
         return &backlight;
+    }
+
+    bool GetBatteryLevel(int& level, bool& charging, bool& discharging) override {
+        if (battery_monitor_ == nullptr) {
+            return false;
+        }
+        charging = battery_monitor_->IsCharging();
+        discharging = battery_monitor_->IsDischarging();
+        level = battery_monitor_->GetBatteryLevel();
+        return true;
     }
 };
 
