@@ -31,6 +31,12 @@ set(SOURCES "audio/audio_codec.cc"
             "display/lvgl_display/jpg/image_to_jpeg.cpp"
             "display/lvgl_display/jpg/jpeg_to_image.c"
             "sensors/mhaibot_sensor_hub.cc"
+            "sensors/sensor_interpret.cc"
+            "sensors/sensor_manager.cc"
+            "sensors/i2c_register_device.cc"
+            "sensors/drivers/qmi8658.cc"
+            "sensors/drivers/pcf85063.cc"
+            "sensors/drivers/pir_sensor.cc"
             "protocols/protocol.cc"
             "protocols/text_glyph_payload.cc"
             "protocols/mqtt_protocol.cc"
@@ -45,7 +51,7 @@ set(SOURCES "audio/audio_codec.cc"
             "main.cc"
             )
 
-set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "sensors")
+set(INCLUDE_DIRS "." "display" "display/lvgl_display" "display/lvgl_display/jpg" "audio" "audio/demuxer" "protocols" "sensors" "sensors/drivers")
 
 # Add board common files
 list(APPEND SOURCES

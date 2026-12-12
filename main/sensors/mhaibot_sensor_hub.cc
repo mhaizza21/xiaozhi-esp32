@@ -1,39 +1,16 @@
 #include "mhaibot_sensor_hub.h"
 
-#include <cmath>
-#include <cstring>
+#include "sensor_interpret.h"
 
 #include <esp_log.h>
 #include <esp_timer.h>
 
+#include <cmath>
+
 #define TAG "MhaibotSensorHub"
 
 namespace {
-constexpr uint8_t kQmi8658Address = 0x6B;
-constexpr uint8_t kQmi8658WhoAmI = 0x00;
-constexpr uint8_t kQmi8658Revision = 0x01;
-constexpr uint8_t kQmi8658Ctrl2 = 0x03;
-constexpr uint8_t kQmi8658Ctrl3 = 0x04;
-constexpr uint8_t kQmi8658Ctrl7 = 0x08;
-constexpr uint8_t kQmi8658AccXL = 0x35;
-constexpr uint8_t kQmi8658TempL = 0x33;
-constexpr float kQmi8658AccelSensitivity4g = 8192.0f;
-constexpr float kQmi8658GyroSensitivity512dps = 64.0f;
-constexpr float kQmi8658TempSensitivity = 256.0f;
-
-constexpr uint8_t kPcf85063Address = 0x51;
-constexpr uint8_t kPcf85063Seconds = 0x04;
-constexpr uint8_t kPcf85063ClockIntegrityMask = 0x80;
-constexpr float kRadToDeg = 57.2957795f;
-constexpr int64_t kTouchFreshWindowUs = 5 * 1000 * 1000;
-
-int16_t Le16(const uint8_t* data) {
-    return static_cast<int16_t>((static_cast<uint16_t>(data[1]) << 8) | data[0]);
-}
-
-uint8_t BcdToDec(uint8_t value) {
-    return static_cast<uint8_t>(((value >> 4) * 10) + (value & 0x0f));
-}
+constexpr int64_t kTouchFreshWindowMs = 5 * 1000;
 
 void AddEspError(cJSON* json, const char* key, esp_err_t status) {
     cJSON_AddStringToObject(json, key, esp_err_to_name(status));
@@ -43,86 +20,37 @@ void AddFloat(cJSON* json, const char* key, float value) {
     cJSON_AddNumberToObject(json, key, std::isfinite(value) ? value : 0.0f);
 }
 
-float Magnitude3(float x, float y, float z) {
-    return std::sqrt((x * x) + (y * y) + (z * z));
-}
-
-const char* TimeBucket(int hour) {
-    if (hour < 0 || hour > 23) {
-        return "unknown";
-    }
-    if (hour < 6) {
-        return "night";
-    }
-    if (hour < 12) {
-        return "morning";
-    }
-    if (hour < 18) {
-        return "afternoon";
-    }
-    return "evening";
+int64_t NowMs() {
+    return esp_timer_get_time() / 1000;
 }
 }  // namespace
 
-MhaibotSensorHub::I2cRegisterDevice::I2cRegisterDevice(i2c_master_bus_handle_t bus, uint8_t address)
-    : bus_(bus), address_(address) {
-}
-
-esp_err_t MhaibotSensorHub::I2cRegisterDevice::Init() {
-    if (initialized_) {
-        return ESP_OK;
-    }
-
-    i2c_device_config_t cfg = {};
-    cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-    cfg.device_address = address_;
-    cfg.scl_speed_hz = 400 * 1000;
-
-    esp_err_t ret = i2c_master_bus_add_device(bus_, &cfg, &device_);
-    if (ret == ESP_OK) {
-        initialized_ = true;
-    }
-    return ret;
-}
-
-esp_err_t MhaibotSensorHub::I2cRegisterDevice::WriteReg(uint8_t reg, uint8_t value) {
-    uint8_t data[2] = {reg, value};
-    return i2c_master_transmit(device_, data, sizeof(data), 100);
-}
-
-esp_err_t MhaibotSensorHub::I2cRegisterDevice::ReadReg(uint8_t reg, uint8_t& value) {
-    return i2c_master_transmit_receive(device_, &reg, sizeof(reg), &value, sizeof(value), 100);
-}
-
-esp_err_t MhaibotSensorHub::I2cRegisterDevice::ReadRegs(uint8_t reg, uint8_t* data, size_t length) {
-    return i2c_master_transmit_receive(device_, &reg, sizeof(reg), data, length, 100);
-}
-
 MhaibotSensorHub::MhaibotSensorHub(i2c_master_bus_handle_t i2c_bus)
-    : i2c_bus_(i2c_bus), motion_(i2c_bus, kQmi8658Address), rtc_(i2c_bus, kPcf85063Address) {
+    : motion_(i2c_bus), rtc_(i2c_bus) {
 }
 
 void MhaibotSensorHub::InitializeMotion() {
-    motion_status_ = motion_.Init();
-    if (motion_status_ != ESP_OK) {
-        ESP_LOGW(TAG, "QMI8658 not initialized: %s", esp_err_to_name(motion_status_));
-        return;
+    if (motion_.Initialize() == ESP_OK) {
+        manager_.AddSource(&motion_);
     }
-
-    motion_status_ = motion_.WriteReg(kQmi8658Ctrl2, 0x41);  // 4g, 250Hz
-    if (motion_status_ == ESP_OK) {
-        motion_status_ = motion_.WriteReg(kQmi8658Ctrl3, 0x55);  // 512dps, 250Hz
-    }
-    if (motion_status_ == ESP_OK) {
-        motion_status_ = motion_.WriteReg(kQmi8658Ctrl7, 0x03);  // accelerometer + gyroscope
-    }
-
-    ESP_LOGI(TAG, "QMI8658 initialization status: %s", esp_err_to_name(motion_status_));
 }
 
 void MhaibotSensorHub::InitializeRtc() {
-    rtc_status_ = rtc_.Init();
-    ESP_LOGI(TAG, "PCF85063 initialization status: %s", esp_err_to_name(rtc_status_));
+    if (rtc_.Initialize() == ESP_OK) {
+        manager_.AddSource(&rtc_);
+        SeedSystemClockFromRtc();
+    }
+}
+
+void MhaibotSensorHub::InitializePir(const PirSensor::Config& config) {
+    if (pir_.Initialize(config) == ESP_OK) {
+        pir_configured_ = true;
+        manager_.AddSource(&pir_);
+    }
+}
+
+void MhaibotSensorHub::StartSampling() {
+    manager_.Start();
 }
 
 void MhaibotSensorHub::SetTouchInitialized(bool lvgl_registered) {
@@ -139,113 +67,23 @@ void MhaibotSensorHub::RecordTouchEvent(const char* event_name) {
     touch_.last_event_us = esp_timer_get_time();
 }
 
-bool MhaibotSensorHub::ReadMotion(MhaibotMotionSample& sample) {
-    if (motion_status_ != ESP_OK) {
-        return false;
+MhaibotSensorSnapshot MhaibotSensorHub::SnapshotOrDirectRead() {
+    MhaibotSensorSnapshot snapshot = manager_.GetSnapshot();
+
+    if (!snapshot.motion_sample.valid) {
+        MhaibotMotionSample sample;
+        if (motion_.Read(sample)) {
+            snapshot.motion_sample = sample;
+            snapshot.motion_context = MhaibotInterpretMotion(sample);
+        }
     }
-
-    uint8_t identity[2] = {};
-    esp_err_t ret = motion_.ReadRegs(kQmi8658WhoAmI, identity, sizeof(identity));
-    if (ret != ESP_OK) {
-        motion_status_ = ret;
-        return false;
+    if (!snapshot.rtc_time.valid) {
+        MhaibotRtcTime time;
+        if (rtc_.Read(time)) {
+            snapshot.rtc_time = time;
+        }
     }
-
-    uint8_t temp[2] = {};
-    ret = motion_.ReadRegs(kQmi8658TempL, temp, sizeof(temp));
-    if (ret != ESP_OK) {
-        motion_status_ = ret;
-        return false;
-    }
-
-    uint8_t motion_data[12] = {};
-    ret = motion_.ReadRegs(kQmi8658AccXL, motion_data, sizeof(motion_data));
-    if (ret != ESP_OK) {
-        motion_status_ = ret;
-        return false;
-    }
-
-    sample.valid = true;
-    sample.who_am_i = identity[0];
-    sample.revision = identity[1];
-    sample.temperature_c = static_cast<float>(Le16(temp)) / kQmi8658TempSensitivity;
-    sample.accel_g[0] = static_cast<float>(Le16(&motion_data[0])) / kQmi8658AccelSensitivity4g;
-    sample.accel_g[1] = static_cast<float>(Le16(&motion_data[2])) / kQmi8658AccelSensitivity4g;
-    sample.accel_g[2] = static_cast<float>(Le16(&motion_data[4])) / kQmi8658AccelSensitivity4g;
-    sample.gyro_dps[0] = static_cast<float>(Le16(&motion_data[6])) / kQmi8658GyroSensitivity512dps;
-    sample.gyro_dps[1] = static_cast<float>(Le16(&motion_data[8])) / kQmi8658GyroSensitivity512dps;
-    sample.gyro_dps[2] = static_cast<float>(Le16(&motion_data[10])) / kQmi8658GyroSensitivity512dps;
-    return true;
-}
-
-MhaibotMotionContext MhaibotSensorHub::InterpretMotion(const MhaibotMotionSample& sample) const {
-    MhaibotMotionContext context;
-    if (!sample.valid) {
-        return context;
-    }
-
-    context.valid = true;
-    context.accel_magnitude_g = Magnitude3(sample.accel_g[0], sample.accel_g[1], sample.accel_g[2]);
-    context.gyro_magnitude_dps = Magnitude3(sample.gyro_dps[0], sample.gyro_dps[1], sample.gyro_dps[2]);
-    context.roll_deg = std::atan2(sample.accel_g[1], sample.accel_g[2]) * kRadToDeg;
-    context.pitch_deg =
-        std::atan2(-sample.accel_g[0], Magnitude3(sample.accel_g[1], sample.accel_g[2], 0.0f)) * kRadToDeg;
-
-    context.low_gravity = context.accel_magnitude_g < 0.35f;
-    context.impact_like_motion = context.accel_magnitude_g > 1.8f;
-    context.shake_like_motion = context.gyro_magnitude_dps > 180.0f || context.impact_like_motion;
-    context.moving = context.gyro_magnitude_dps > 25.0f || std::fabs(context.accel_magnitude_g - 1.0f) > 0.18f;
-    context.tilted = std::fabs(context.roll_deg) > 50.0f || std::fabs(context.pitch_deg) > 50.0f;
-    context.stable = !context.moving && context.accel_magnitude_g > 0.75f && context.accel_magnitude_g < 1.25f;
-
-    if (context.low_gravity) {
-        context.posture = "lifted_or_freefall";
-        context.primary_event = "low_gravity";
-        context.suggested_face = "startled";
-    } else if (sample.accel_g[2] < -0.75f) {
-        context.posture = "face_down";
-        context.primary_event = "face_down";
-        context.suggested_face = "concerned";
-    } else if (std::fabs(sample.accel_g[0]) > 0.75f || std::fabs(sample.accel_g[1]) > 0.75f) {
-        context.posture = "side_or_strong_tilt";
-        context.primary_event = context.shake_like_motion ? "shake_like_motion" : "tilted";
-        context.suggested_face = context.shake_like_motion ? "startled" : "attentive";
-    } else {
-        context.posture = "upright";
-        context.primary_event = context.shake_like_motion ? "shake_like_motion" : (context.moving ? "moving" : "stable");
-        context.suggested_face = context.shake_like_motion ? "startled" : (context.moving ? "attentive" : "neutral");
-    }
-
-    if (context.impact_like_motion) {
-        context.primary_event = "impact_like_motion";
-        context.suggested_face = "startled";
-    }
-
-    return context;
-}
-
-bool MhaibotSensorHub::ReadRtcTime(MhaibotRtcTime& time) {
-    if (rtc_status_ != ESP_OK) {
-        return false;
-    }
-
-    uint8_t data[7] = {};
-    esp_err_t ret = rtc_.ReadRegs(kPcf85063Seconds, data, sizeof(data));
-    if (ret != ESP_OK) {
-        rtc_status_ = ret;
-        return false;
-    }
-
-    time.valid = true;
-    time.clock_integrity_ok = (data[0] & kPcf85063ClockIntegrityMask) == 0;
-    time.second = BcdToDec(data[0] & 0x7f);
-    time.minute = BcdToDec(data[1] & 0x7f);
-    time.hour = BcdToDec(data[2] & 0x3f);
-    time.day = BcdToDec(data[3] & 0x3f);
-    time.weekday = data[4] & 0x07;
-    time.month = BcdToDec(data[5] & 0x1f);
-    time.year = 2000 + BcdToDec(data[6]);
-    return true;
+    return snapshot;
 }
 
 cJSON* MhaibotSensorHub::GetStatusJson() {
@@ -253,21 +91,27 @@ cJSON* MhaibotSensorHub::GetStatusJson() {
     cJSON_AddStringToObject(json, "board_sensor_profile", "waveshare-esp32-s3-touch-lcd-1.69");
     cJSON_AddBoolToObject(json, "touch_initialized", touch_.initialized);
     cJSON_AddBoolToObject(json, "touch_lvgl_registered", touch_.lvgl_registered);
-    AddEspError(json, "motion_status", motion_status_);
-    AddEspError(json, "rtc_status", rtc_status_);
-    cJSON_AddBoolToObject(json, "pir_ready", false);
+    AddEspError(json, "motion_status", motion_.status());
+    AddEspError(json, "rtc_status", rtc_.status());
+    cJSON_AddBoolToObject(json, "sampling_task_running", manager_.running());
+    cJSON_AddBoolToObject(json, "pir_ready", pir_configured_ && pir_.available());
     cJSON_AddBoolToObject(json, "camera_ready", false);
-    cJSON_AddStringToObject(json, "pir_note", "Architecture placeholder only; GPIO is not assigned yet.");
-    cJSON_AddStringToObject(json, "camera_note", "Architecture placeholder only; camera module and pin map are not selected yet.");
+    cJSON_AddStringToObject(
+        json, "pir_note",
+        pir_configured_ ? "PIR source configured by the board."
+                        : "PIR driver is built but no GPIO is assigned; define MHAIBOT_PIR_GPIO in the board config to enable it.");
+    cJSON_AddStringToObject(
+        json, "camera_note",
+        "Integration point only; camera module and pin map are not selected yet. See sensors/camera_source.h.");
     return json;
 }
 
 cJSON* MhaibotSensorHub::GetMotionJson() {
     MhaibotMotionSample sample;
-    bool ok = ReadMotion(sample);
+    bool ok = motion_.Read(sample);
     cJSON* json = cJSON_CreateObject();
     cJSON_AddBoolToObject(json, "valid", ok);
-    AddEspError(json, "status", motion_status_);
+    AddEspError(json, "status", motion_.status());
     if (!ok) {
         return json;
     }
@@ -292,10 +136,10 @@ cJSON* MhaibotSensorHub::GetMotionJson() {
 
 cJSON* MhaibotSensorHub::GetRtcJson() {
     MhaibotRtcTime time;
-    bool ok = ReadRtcTime(time);
+    bool ok = rtc_.Read(time);
     cJSON* json = cJSON_CreateObject();
     cJSON_AddBoolToObject(json, "valid", ok);
-    AddEspError(json, "status", rtc_status_);
+    AddEspError(json, "status", rtc_.status());
     if (!ok) {
         return json;
     }
@@ -313,37 +157,41 @@ cJSON* MhaibotSensorHub::GetRtcJson() {
 
 cJSON* MhaibotSensorHub::GetTouchJson() {
     cJSON* json = cJSON_CreateObject();
-    int64_t now_us = esp_timer_get_time();
-    int64_t age_ms = touch_.last_event_us > 0 ? (now_us - touch_.last_event_us) / 1000 : -1;
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t age_ms = touch_.last_event_us > 0 ? (now_us - touch_.last_event_us) / 1000 : -1;
+    const MhaibotSensorSnapshot snapshot = manager_.GetSnapshot();
+
     cJSON_AddBoolToObject(json, "initialized", touch_.initialized);
     cJSON_AddBoolToObject(json, "lvgl_registered", touch_.lvgl_registered);
     cJSON_AddStringToObject(json, "last_event", touch_.last_event.c_str());
     cJSON_AddNumberToObject(json, "event_count", touch_.event_count);
     cJSON_AddNumberToObject(json, "last_event_age_ms", static_cast<double>(age_ms));
-    cJSON_AddBoolToObject(json, "recent", age_ms >= 0 && age_ms <= (kTouchFreshWindowUs / 1000));
-    cJSON_AddStringToObject(json, "note", "Detailed touch gestures are handled by LVGL; this diagnostic reports board-level bring-up state.");
+    cJSON_AddBoolToObject(json, "recent", age_ms >= 0 && age_ms <= kTouchFreshWindowMs);
+    cJSON_AddBoolToObject(json, "touch_point_valid", snapshot.touch_sample.valid);
+    cJSON_AddBoolToObject(json, "touched_now", snapshot.touch_sample.touched);
+    cJSON_AddNumberToObject(json, "x", snapshot.touch_sample.x);
+    cJSON_AddNumberToObject(json, "y", snapshot.touch_sample.y);
+    cJSON_AddStringToObject(json, "note",
+                            "Widget-level touch handling stays in LVGL; gesture events (tap, pet, startle) come from the sampling task.");
     return json;
 }
 
 cJSON* MhaibotSensorHub::GetInteractionContextJson() {
-    MhaibotMotionSample motion_sample;
-    bool motion_ok = ReadMotion(motion_sample);
-    MhaibotMotionContext motion_context = InterpretMotion(motion_sample);
+    const MhaibotSensorSnapshot snapshot = SnapshotOrDirectRead();
+    const MhaibotMotionContext& motion_context = snapshot.motion_context;
 
-    MhaibotRtcTime rtc_time;
-    bool rtc_ok = ReadRtcTime(rtc_time);
-
-    int64_t now_us = esp_timer_get_time();
-    int64_t touch_age_ms = touch_.last_event_us > 0 ? (now_us - touch_.last_event_us) / 1000 : -1;
-    bool recent_touch = touch_age_ms >= 0 && touch_age_ms <= (kTouchFreshWindowUs / 1000);
+    const int64_t now_us = esp_timer_get_time();
+    const int64_t touch_age_ms = touch_.last_event_us > 0 ? (now_us - touch_.last_event_us) / 1000 : -1;
+    const bool recent_touch = touch_age_ms >= 0 && touch_age_ms <= kTouchFreshWindowMs;
 
     cJSON* json = cJSON_CreateObject();
-    cJSON_AddStringToObject(json, "schema", "mhaibot.sensor_interaction_context.v1");
-    cJSON_AddBoolToObject(json, "motion_valid", motion_ok && motion_context.valid);
-    cJSON_AddBoolToObject(json, "rtc_valid", rtc_ok);
+    cJSON_AddStringToObject(json, "schema", "mhaibot.sensor_interaction_context.v2");
+    cJSON_AddBoolToObject(json, "motion_valid", motion_context.valid);
+    cJSON_AddBoolToObject(json, "rtc_valid", snapshot.rtc_time.valid);
     cJSON_AddBoolToObject(json, "touch_recent", recent_touch);
-    AddEspError(json, "motion_status", motion_status_);
-    AddEspError(json, "rtc_status", rtc_status_);
+    cJSON_AddBoolToObject(json, "sampling_task_running", manager_.running());
+    AddEspError(json, "motion_status", motion_.status());
+    AddEspError(json, "rtc_status", rtc_.status());
 
     cJSON* motion = cJSON_CreateObject();
     cJSON_AddStringToObject(motion, "posture", motion_context.posture.c_str());
@@ -371,16 +219,32 @@ cJSON* MhaibotSensorHub::GetInteractionContextJson() {
     cJSON_AddItemToObject(json, "touch", touch);
 
     cJSON* rtc = cJSON_CreateObject();
-    cJSON_AddBoolToObject(rtc, "valid", rtc_ok);
-    if (rtc_ok) {
-        cJSON_AddBoolToObject(rtc, "clock_integrity_ok", rtc_time.clock_integrity_ok);
-        cJSON_AddNumberToObject(rtc, "hour", rtc_time.hour);
-        cJSON_AddStringToObject(rtc, "time_bucket", TimeBucket(rtc_time.hour));
+    cJSON_AddBoolToObject(rtc, "valid", snapshot.rtc_time.valid);
+    if (snapshot.rtc_time.valid) {
+        cJSON_AddBoolToObject(rtc, "clock_integrity_ok", snapshot.rtc_time.clock_integrity_ok);
+        cJSON_AddNumberToObject(rtc, "hour", snapshot.rtc_time.hour);
+        cJSON_AddStringToObject(rtc, "time_bucket", MhaibotTimeBucket(snapshot.rtc_time.hour));
     }
     cJSON_AddItemToObject(json, "rtc", rtc);
 
+    cJSON* presence = cJSON_CreateObject();
+    cJSON_AddBoolToObject(presence, "valid", snapshot.presence.valid);
+    cJSON_AddBoolToObject(presence, "present", snapshot.presence.present);
+    cJSON_AddStringToObject(presence, "source", pir_configured_ ? "pir" : "none");
+    cJSON_AddItemToObject(json, "presence", presence);
+
+    cJSON* last_event = cJSON_CreateObject();
+    cJSON_AddStringToObject(last_event, "name", MhaibotSensorEventName(snapshot.last_event));
+    cJSON_AddNumberToObject(last_event, "count", snapshot.event_count);
+    cJSON_AddNumberToObject(last_event, "age_ms",
+                            snapshot.timestamp_ms > 0
+                                ? static_cast<double>(NowMs() - snapshot.timestamp_ms)
+                                : -1.0);
+    cJSON_AddItemToObject(json, "last_event", last_event);
+
     cJSON_AddStringToObject(json, "behavior_boundary",
-                            "Read-only context for future behavior mapping; this call does not move servos or change the face.");
-    cJSON_AddStringToObject(json, "future_inputs", "PIR and camera can feed this schema later without changing MCP callers.");
+                            "Read-only context. Face changes are driven by the event listeners on the board, not by this call.");
+    cJSON_AddStringToObject(json, "future_inputs",
+                            "PIR reports through presence; a camera can report through the same field later without changing MCP callers.");
     return json;
 }
