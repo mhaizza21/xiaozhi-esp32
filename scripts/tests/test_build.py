@@ -17,6 +17,28 @@ assert SPEC.loader is not None
 SPEC.loader.exec_module(build)
 
 
+class RunIdfTests(unittest.TestCase):
+    def test_windows_runs_idf_py_with_current_python_interpreter(self):
+        completed = mock.Mock(returncode=0)
+        idf_path = Path("C:/esp/v6.0.2/esp-idf")
+
+        with (
+            mock.patch.object(build.os, "name", "nt"),
+            mock.patch.dict(build.os.environ, {"IDF_PATH": str(idf_path)}),
+            mock.patch.object(build.subprocess, "run", return_value=completed) as run,
+        ):
+            build._run_idf("build")
+
+        run.assert_called_once_with(
+            [
+                build.sys.executable,
+                str(idf_path / "tools" / "idf.py"),
+                "build",
+            ],
+            check=False,
+        )
+
+
 class VersionTests(unittest.TestCase):
     def test_parse_and_match(self):
         self.assertEqual(build._parse_version("ESP-IDF v6.0.1"), (6, 0, 1))
